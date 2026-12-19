@@ -64,6 +64,7 @@ func (s *HookSuite) TestHookCalls() {
 		expectedFailed []bool
 		maxSegmentSize int64
 		blockSegment   uint64
+		expectedBroken bool
 	}{
 		{
 			name: "prepare skips payloads",
@@ -85,6 +86,22 @@ func (s *HookSuite) TestHookCalls() {
 			expectedEvents: []string{"a:prepare", "a:abort", "b:prepare", "b:commit"},
 			expectedLSNs:   [][]uint64{nil, {1}},
 			expectedFailed: []bool{true, false},
+		},
+		{
+			name: "failed rollback of a later request aborts an earlier success",
+			requests: []hookCase{
+				{name: "a", payloads: [][]byte{appendSetCommand}},
+				{name: "b", payloads: [][]byte{appendDeleteCommand, appendDeleteCommand}},
+			},
+			// b's first record rolls to seg-2 and its second to seg-3, which
+			// already exists; cutting b back out of seg-1 then fails.
+			maxSegmentSize: oneRecordSegment,
+			blockSegment:   3,
+			setup:          func(f *faults) { f.set(&f.truncates, 0) },
+			expectedEvents: []string{"a:prepare", "b:prepare", "b:abort", "a:abort"},
+			expectedLSNs:   [][]uint64{nil, nil},
+			expectedFailed: []bool{true, true},
+			expectedBroken: true,
 		},
 		{
 			name: "group failure aborts every prepared request",
@@ -164,6 +181,9 @@ func (s *HookSuite) TestHookCalls() {
 				actual := <-request.resultCh
 				s.Require().Equal(tc.expectedFailed[i], actual.err != nil, "request %d: %v", i, actual.err)
 				s.Require().Equal(tc.expectedLSNs[i], actual.assignedLSNs, "request %d", i)
+				if tc.expectedBroken {
+					s.Require().ErrorIs(actual.err, ErrBroken, "request %d", i)
+				}
 			}
 			s.Require().Equal(tc.expectedEvents, events)
 		})
@@ -194,4 +214,28 @@ func (s *HookSuite) TestAppendBatchWithHookWritesKeptPayloads() {
 	}
 	s.Require().NoError(reader.Err())
 	s.Require().Equal([][]byte{appendDeleteCommand, appendSnapshotChunk}, actualPayloads)
+}
+
+// A hook that drops every payload writes nothing: the request succeeds with no
+// LSNs, its hook commits, and an empty log stays empty.
+func (s *HookSuite) TestHookDroppingEveryPayloadLeavesLogEmpty() {
+	w, _, err := Open(s.dir, WithSyncPolicy(SyncBatched))
+	s.Require().NoError(err)
+	defer func() { s.Require().NoError(w.Close()) }()
+
+	var events []string
+	hook := &recordingHook{events: &events, name: "a", keep: []bool{false, false}}
+	actualLSNs, err := w.AppendBatchWithHook(context.Background(),
+		[][]byte{appendSetCommand, appendDeleteCommand}, hook)
+	s.Require().NoError(err)
+	s.Require().Empty(actualLSNs)
+	s.Require().Equal([]string{"a:prepare", "a:commit"}, events)
+	s.Require().Equal(uint64(0), w.FirstLSN())
+	s.Require().Equal(uint64(0), w.LastLSN())
+
+	actualLSN, err := w.Append(context.Background(), appendSetCommand)
+	s.Require().NoError(err)
+	s.Require().Equal(uint64(1), actualLSN)
+	s.Require().Equal(uint64(1), w.FirstLSN())
+	s.Require().Equal(uint64(1), w.LastLSN())
 }

@@ -341,8 +341,10 @@ func (w *WAL) writeGroup(batch []*appendRequest, results []appendResult, prepare
 			continue
 		}
 
+		// A request whose hook dropped every payload wrote nothing, so it must
+		// not publish LSNs, wake followers or need an fsync.
 		results[i] = appendResult{assignedLSNs: assignedLSNs}
-		wroteAny = true
+		wroteAny = wroteAny || len(assignedLSNs) > 0
 	}
 
 	return wroteAny, nil
@@ -829,6 +831,12 @@ func (w *WAL) cutEverything(baseLSNs []uint64, nextLSN uint64) error {
 
 	replacement, err := segment.CreateWrapped(w.root, nextLSN, w.opts.fileWrap)
 	if err != nil {
+		if errors.Is(err, segment.ErrLeftBehind) {
+			// A stray seg-<nextLSN> would later overlap the active segment and
+			// make recovery drop it, so the WAL cannot go on.
+			return w.breakWith(err)
+		}
+
 		return err
 	}
 

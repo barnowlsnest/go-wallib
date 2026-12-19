@@ -339,6 +339,35 @@ func (s *RollbackSuite) TestFailedSegmentCleanupBreaksWAL() {
 	s.Require().NoError(w.Close())
 }
 
+// If a cut of the whole log cannot remove the file of its failed new segment,
+// the WAL is broken.
+func (s *RollbackSuite) TestFailedCutEverythingCleanupBreaksWAL() {
+	if os.Geteuid() == 0 {
+		s.T().Skip("root ignores directory permissions")
+	}
+
+	w := s.open(WithSyncPolicy(SyncBatched))
+
+	_, err := w.Append(context.Background(), appendSetCommand)
+	s.Require().NoError(err)
+
+	// The new segment's header fsync fails, and a read-only directory makes
+	// removing its file fail.
+	s.faults.onSyncFail = func() { s.Require().NoError(os.Chmod(s.dir, 0o500)) }
+	defer func() { s.Require().NoError(os.Chmod(s.dir, 0o700)) }()
+
+	s.faults.set(&s.faults.syncs, 0)
+	err = w.CutOffset(2)
+	s.Require().ErrorIs(err, ErrBroken)
+	s.Require().ErrorIs(err, segment.ErrLeftBehind)
+
+	_, err = w.Append(context.Background(), appendDeleteCommand)
+	s.Require().ErrorIs(err, ErrBroken)
+
+	s.Require().NoError(os.Chmod(s.dir, 0o700))
+	s.Require().NoError(w.Close())
+}
+
 // A request that fails on its own and whose rollback also fails reports ErrBroken.
 func (s *RollbackSuite) TestFailedRequestRollbackFailureReportsBroken() {
 	w := s.open(
