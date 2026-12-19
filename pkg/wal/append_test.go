@@ -204,7 +204,8 @@ func (s *AppendSuite) TestWriteFailureFailsWholeBatch() {
 	_, err := w.Append(context.Background(), appendSetCommand)
 	s.Require().NoError(err)
 
-	// A closed file makes the group's single write fail.
+	// A closed file makes the group's single write fail, and the rollback that
+	// follows fails too, so the WAL is broken until it is reopened.
 	s.Require().NoError(w.active.Close())
 	group := []*appendRequest{
 		newTestRequest(appendDeleteCommand),
@@ -214,23 +215,23 @@ func (s *AppendSuite) TestWriteFailureFailsWholeBatch() {
 
 	for _, request := range group {
 		actual := <-request.resultCh
-		s.Require().Error(actual.err)
+		s.Require().ErrorIs(actual.err, ErrBroken)
 		s.Require().Nil(actual.assignedLSNs)
 	}
 	s.Require().Equal(uint64(1), w.LastLSN())
-	s.Require().Equal(uint64(2), w.nextLSN)
 
-	// With a working handle on the same file, the next append reuses LSN 2.
-	reopened, err := segment.Open(w.root, w.active.BaseLSN())
-	s.Require().NoError(err)
-	w.mu.Lock()
-	w.active = reopened
-	w.mu.Unlock()
+	_, err = w.AppendBatch(context.Background(), [][]byte{appendDeleteCommand})
+	s.Require().ErrorIs(err, ErrBroken)
+	s.Require().ErrorIs(w.CutOffset(1), ErrBroken)
+	s.Require().ErrorIs(w.Truncate(1), ErrBroken)
+	_ = w.Close()
 
-	actualLSNs, err := w.AppendBatch(context.Background(), [][]byte{appendDeleteCommand, appendSetCommand})
+	// After reopening, the log holds only the record written before the failure.
+	reopened := s.open(WithSyncPolicy(SyncBatched))
+	actualLSNs, err := reopened.AppendBatch(context.Background(), [][]byte{appendDeleteCommand, appendSetCommand})
 	s.Require().NoError(err)
 	s.Require().Equal([]uint64{2, 3}, actualLSNs)
-	s.Require().NoError(w.Close())
+	s.Require().NoError(reopened.Close())
 
 	readLSNs, readPayloads := s.readAll()
 	s.Require().Equal([]uint64{1, 2, 3}, readLSNs)

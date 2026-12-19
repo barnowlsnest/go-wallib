@@ -21,40 +21,31 @@ type openedSeg struct {
 
 // WAL is a Write-Ahead Log. It is safe for concurrent use.
 type WAL struct {
-	closeErr    error
-	active      *segment.Segment
-	closed      chan struct{}
-	requestCh   chan *appendRequest
-	controlCh   chan chan error
-	truncateCh  chan *writerOpRequest
-	cutCh       chan *writerOpRequest
-	subscribeCh chan wakeup
-	root        *os.Root
-	// handles shares read descriptors of segment files between Readers.
-	handles *readHandles
-	dir     string
-	// segmentBaseLSNs lists segment base LSNs, oldest first. Readers share it
-	// without copying (see snapshotLocked), so once readers can exist an element
-	// is never overwritten: change it only by appending, re-slicing, or
-	// assigning a new slice.
+	broken          error
+	closeErr        error
+	requestCh       chan *appendRequest
+	active          *segment.Segment
+	closed          chan struct{}
+	truncateCh      chan *writerOpRequest
+	cutCh           chan *writerOpRequest
+	subscribeCh     chan wakeup
+	root            *os.Root
+	handles         *readHandles
+	indexes         map[uint64][]segment.IndexEntry
+	controlCh       chan chan error
+	dir             string
+	pendingWaiters  []chan struct{}
 	segmentBaseLSNs []uint64
-	// indexes maps a segment's base LSN to its published index entries, so a
-	// reader can start near its LSN instead of at the segment start. Guarded by
-	// mu; only the writer goroutine changes it.
-	indexes        map[uint64][]segment.IndexEntry
-	pendingWaiters []chan struct{}
-	opts           options
-	wg             sync.WaitGroup
-	nextLSN        uint64
-	// stagedFromLSN is the LSN of the first record in the active segment's write
-	// buffer, i.e. nextLSN as of the last flush. Only the writer goroutine uses it.
-	stagedFromLSN uint64
-	firstLSN      uint64
-	lastLSN       uint64
-	closeMu       sync.RWMutex
-	mu            sync.RWMutex
-	closeOnce     sync.Once
-	isClosed      bool
+	opts            options
+	wg              sync.WaitGroup
+	nextLSN         uint64
+	firstLSN        uint64
+	stagedFromLSN   uint64
+	lastLSN         uint64
+	closeMu         sync.RWMutex
+	mu              sync.RWMutex
+	closeOnce       sync.Once
+	isClosed        bool
 }
 
 // Open recovers an existing log in dir or creates a new one. It returns a
@@ -183,7 +174,7 @@ func (w *WAL) initEmptyLog() (*RecoveryReport, error) {
 		return nil, err
 	}
 
-	w.active = seg
+	w.active = w.adopt(seg)
 	w.segmentBaseLSNs = []uint64{1}
 	w.indexes = make(map[uint64][]segment.IndexEntry)
 	w.nextLSN = 1
@@ -362,7 +353,7 @@ func (w *WAL) installState(segments []openedSeg, firstLSN, lastLSN uint64) error
 		}
 	}
 
-	w.active = segments[lastIdx].seg
+	w.active = w.adopt(segments[lastIdx].seg)
 	activeBaseLSN := w.active.BaseLSN()
 
 	w.firstLSN = firstLSN
@@ -428,9 +419,10 @@ func (w *WAL) LastLSN() uint64 {
 // Append durably writes payload as a single record and returns its LSN. It
 // blocks until the configured SyncPolicy's durability guarantee is met.
 //
-// Delivery is at-least-once: if Append returns (lsn, nil) the record is durable;
-// if it returns an error, or the process dies before it returns, the record may
-// or may not be durable, and a retry may create a duplicate with a NEW LSN.
+// If Append returns (lsn, nil) the record is durable. If it returns an error,
+// the record was rolled back and is never read or recovered, unless the error
+// wraps ErrBroken. If the process dies before Append returns, the record may or
+// may not be durable, and a retry may create a duplicate with a NEW LSN.
 // Deduplicate using a caller key embedded in the payload, not the LSN.
 func (w *WAL) Append(ctx context.Context, payload []byte) (uint64, error) {
 	assignedLSNs, err := w.AppendBatch(ctx, [][]byte{payload})

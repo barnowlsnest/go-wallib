@@ -14,7 +14,7 @@ import (
 // single writable Segment. All file access is confined to the WAL directory via
 // the *os.Root the WAL holds.
 type Segment struct {
-	file *os.File
+	file File
 	name string
 	// staged holds encoded records that Stage added and Flush has not written yet.
 	staged []byte
@@ -27,6 +27,16 @@ type Segment struct {
 	size          int64  // total bytes written, including the header
 	lastLSN       uint64 // highest record LSN; baseLSN-1 when the segment is empty
 	stagedLastLSN uint64 // highest LSN in staged
+}
+
+// File is the part of *os.File a Segment uses. It exists so tests can wrap a
+// segment's file to inject write, fsync and truncate failures.
+type File interface {
+	io.ReaderAt
+	io.WriterAt
+	Sync() error
+	Truncate(size int64) error
+	Close() error
 }
 
 // maxRetainedStaged is the largest staged buffer kept for reuse after a Flush.
@@ -139,6 +149,10 @@ func Open(root *os.Root, baseLSN uint64) (*Segment, error) {
 		lastLSN: baseLSN - 1,
 	}, nil
 }
+
+// WrapFile replaces the segment's file with wrap(file). The WAL uses it only to
+// install a test's fault-injecting file.
+func (s *Segment) WrapFile(wrap func(File) File) { s.file = wrap(s.file) }
 
 // Name returns the segment's filename (relative to the WAL directory root).
 func (s *Segment) Name() string { return s.name }
@@ -288,6 +302,32 @@ func (s *Segment) TruncateTo(offset int64) error {
 	}
 
 	s.size = offset
+
+	return nil
+}
+
+// Rewind drops everything from byte offset onward, counting staged bytes as if
+// they followed the file. lastLSN is the highest LSN left before offset. If
+// offset is past the file's end, only staged bytes are dropped, as Discard does,
+// and the file is not touched. Otherwise every staged byte is dropped and the
+// file is truncated to offset and fsynced, which also removes any bytes a failed
+// write left past the file's end; the index loses its entries from offset on.
+func (s *Segment) Rewind(offset int64, lastLSN uint64) error {
+	if offset > s.size {
+		s.Discard(int(offset-s.size), lastLSN)
+
+		return nil
+	}
+
+	s.Discard(0, 0)
+	if err := s.TruncateTo(offset); err != nil {
+		return err
+	}
+
+	s.lastLSN = lastLSN
+	for len(s.index) > 0 && s.index[len(s.index)-1].Offset >= offset {
+		s.index = s.index[:len(s.index)-1]
+	}
 
 	return nil
 }

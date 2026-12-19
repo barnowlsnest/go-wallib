@@ -18,6 +18,7 @@ const writeBufferLimit = 4 << 20
 // appendRequest is a single append handed to the writer goroutine.
 type appendRequest struct {
 	ctx      context.Context
+	hook     AppendHook
 	resultCh chan appendResult
 	payloads [][]byte
 }
@@ -114,6 +115,11 @@ func (w *WAL) wakeFollowers() {
 // AppendBatch durably writes multiple records as one group commit and returns
 // their assigned LSNs in order. See Append for delivery semantics.
 func (w *WAL) AppendBatch(ctx context.Context, payloads [][]byte) ([]uint64, error) {
+	return w.appendBatch(ctx, payloads, nil)
+}
+
+// appendBatch is AppendBatch with an optional hook (see AppendBatchWithHook).
+func (w *WAL) appendBatch(ctx context.Context, payloads [][]byte, hook AppendHook) ([]uint64, error) {
 	for _, payload := range payloads {
 		if record.EncodedSize(len(payload)) > w.opts.maxRecordSize {
 			return nil, ErrRecordTooLarge
@@ -122,6 +128,7 @@ func (w *WAL) AppendBatch(ctx context.Context, payloads [][]byte) ([]uint64, err
 
 	request := &appendRequest{
 		ctx:      ctx,
+		hook:     hook,
 		resultCh: make(chan appendResult, 1),
 		payloads: payloads,
 	}
@@ -248,14 +255,57 @@ func (w *WAL) drain() {
 // and delivers each request's result. It runs only on the writer goroutine.
 //
 // The records of every request are staged in one buffer and written with one
-// write per segment (or per writeBufferLimit bytes). If such a write fails, every
-// request in the batch fails, as it does when the batch's fsync fails.
+// write per segment (or per writeBufferLimit bytes). If such a write or the
+// batch's fsync fails, every request in the batch fails and the log is rolled
+// back to where it stood before the batch, so a failed append leaves nothing
+// behind. Hooks of prepared requests are committed or aborted before any result
+// is delivered.
 func (w *WAL) commit(batch []*appendRequest) {
 	results := make([]appendResult, len(batch))
-	wroteAny := false
+	prepared := make([]bool, len(batch))
+
+	if w.broken != nil {
+		failPending(results, w.broken)
+		deliver(batch, results)
+
+		return
+	}
+
+	groupMark := w.mark()
 	w.stagedFromLSN = w.nextLSN
 
-	var writeErr error
+	wroteAny, writeErr := w.writeGroup(batch, results, prepared)
+	if writeErr == nil && wroteAny {
+		if failed, ok := errors.AsType[*writeFailure](w.flushStaged()); ok {
+			writeErr = failed.err
+		}
+	}
+
+	if writeErr == nil && wroteAny {
+		writeErr = w.flushAfterCommit()
+	}
+
+	switch {
+	case writeErr != nil:
+		if w.broken == nil {
+			_ = w.rollBack(groupMark)
+		}
+
+		failPending(results, w.withBroken(writeErr))
+	case wroteAny:
+		w.publishLastLSN()
+		w.wakeFollowers()
+	}
+
+	finishHooks(batch, results, prepared)
+	deliver(batch, results)
+}
+
+// writeGroup stages every request of a batch in order. A request that fails
+// alone is rolled back and its hook aborted at once, before the next request is
+// prepared. It returns the error that fails the whole batch: a failed write, or
+// a rollback that failed and broke the WAL.
+func (w *WAL) writeGroup(batch []*appendRequest, results []appendResult, prepared []bool) (wroteAny bool, groupErr error) {
 	for i, request := range batch {
 		if err := request.ctx.Err(); err != nil {
 			results[i] = appendResult{err: err}
@@ -263,14 +313,30 @@ func (w *WAL) commit(batch []*appendRequest) {
 			continue
 		}
 
-		assignedLSNs, err := w.writeRequest(request)
-		if failed, ok := errors.AsType[*writeFailure](err); ok {
-			writeErr = failed.err
+		requestMark := w.mark()
+		keep, err := request.prepare()
+		prepared[i] = request.hook != nil
 
-			break
+		var assignedLSNs []uint64
+		if err == nil {
+			assignedLSNs, err = w.writeRequest(request, keep)
 		}
+
+		if failed, ok := errors.AsType[*writeFailure](err); ok {
+			return wroteAny, failed.err
+		}
+
 		if err != nil {
-			results[i] = appendResult{err: err}
+			rollbackErr := w.rollBack(requestMark)
+			results[i] = appendResult{err: w.withBroken(err)}
+			if prepared[i] {
+				request.hook.Abort()
+				prepared[i] = false
+			}
+
+			if rollbackErr != nil {
+				return wroteAny, err
+			}
 
 			continue
 		}
@@ -279,20 +345,44 @@ func (w *WAL) commit(batch []*appendRequest) {
 		wroteAny = true
 	}
 
-	if writeErr == nil && wroteAny {
-		var failed *writeFailure
-		if errors.As(w.flushStaged(), &failed) {
-			writeErr = failed.err
+	return wroteAny, nil
+}
+
+// prepare runs the request's hook, if any, and returns which payloads to write;
+// nil keeps them all.
+func (r *appendRequest) prepare() ([]bool, error) {
+	if r.hook == nil {
+		return nil, nil
+	}
+
+	keep := r.hook.Prepare()
+	if keep != nil && len(keep) != len(r.payloads) {
+		return nil, ErrInvalidHookResult
+	}
+
+	return keep, nil
+}
+
+// finishHooks commits the hook of every prepared request that succeeded and
+// aborts the hook of every prepared request that failed.
+func finishHooks(batch []*appendRequest, results []appendResult, prepared []bool) {
+	for i, request := range batch {
+		if !prepared[i] {
+			continue
 		}
-	}
 
-	switch {
-	case writeErr != nil:
-		failPending(results, writeErr)
-	case wroteAny:
-		w.finishBatch(results)
-	}
+		if results[i].err != nil {
+			request.hook.Abort()
 
+			continue
+		}
+
+		request.hook.Commit()
+	}
+}
+
+// deliver sends each request its result.
+func deliver(batch []*appendRequest, results []appendResult) {
 	for i, request := range batch {
 		request.resultCh <- results[i]
 	}
@@ -350,25 +440,6 @@ func (w *WAL) publishIndex() {
 	w.mu.Unlock()
 }
 
-// finishBatch fsyncs the group commit (unless the interval flusher owns
-// durability) and publishes the new bounds. If the fsync fails the durability
-// guarantee is broken, so the error replaces the success result of every request
-// that had written.
-func (w *WAL) finishBatch(results []appendResult) {
-	if err := w.flushAfterCommit(); err != nil {
-		for i := range results {
-			if results[i].err == nil {
-				results[i] = appendResult{err: err}
-			}
-		}
-
-		return
-	}
-
-	w.publishLastLSN()
-	w.wakeFollowers()
-}
-
 // flushAfterCommit fsyncs the active segment unless SyncInterval defers that to
 // the background flusher.
 func (w *WAL) flushAfterCommit() error {
@@ -379,20 +450,18 @@ func (w *WAL) flushAfterCommit() error {
 	return w.active.Sync()
 }
 
-// writeRequest stages every payload in one request, assigning gapless LSNs. If a
-// record fails for this request alone (a roll or encode error), the request's
-// records that are still staged are dropped and their LSNs reused; any part
-// already written by an earlier flush in this request stays.
-func (w *WAL) writeRequest(request *appendRequest) ([]uint64, error) {
-	startLSN, keep := w.nextLSN, w.active.Staged()
+// writeRequest stages the payloads of one request that keep selects (all of
+// them when keep is nil), assigning gapless LSNs. On an error the caller rolls
+// the request back.
+func (w *WAL) writeRequest(request *appendRequest, keep []bool) ([]uint64, error) {
 	assignedLSNs := make([]uint64, 0, len(request.payloads))
-	for _, payload := range request.payloads {
+	for i, payload := range request.payloads {
+		if i < len(keep) && !keep[i] {
+			continue
+		}
+
 		lsn := w.nextLSN
 		if err := w.writeRecord(lsn, payload); err != nil {
-			if _, ok := errors.AsType[*writeFailure](err); !ok {
-				w.dropStaged(startLSN, keep)
-			}
-
 			return nil, err
 		}
 
@@ -401,20 +470,6 @@ func (w *WAL) writeRequest(request *appendRequest) ([]uint64, error) {
 	}
 
 	return assignedLSNs, nil
-}
-
-// dropStaged undoes the staging done by a failed request that started at
-// startLSN with keep bytes already staged. If a flush ran since then (including
-// one by a roll right at the request's first record), everything staged now
-// belongs to that request; when stagedFromLSN equals startLSN with no flush,
-// keep is already zero.
-func (w *WAL) dropStaged(startLSN uint64, keep int) {
-	if w.stagedFromLSN >= startLSN {
-		startLSN, keep = w.stagedFromLSN, 0
-	}
-
-	w.active.Discard(keep, startLSN-1)
-	w.nextLSN = startLSN
 }
 
 // writeRecord applies the segment-roll rule, then stages one record in the
@@ -456,6 +511,8 @@ func (w *WAL) roll(baseLSN uint64) error {
 		return err
 	}
 
+	w.adopt(newSegment)
+
 	sealed := w.active
 
 	w.mu.Lock()
@@ -495,6 +552,10 @@ func (w *WAL) syncActive() error {
 // the writer goroutine, so it cannot race with appends or rolls. The active
 // (last) segment is never deleted.
 func (w *WAL) doTruncate(upTo uint64) error {
+	if w.broken != nil {
+		return w.broken
+	}
+
 	w.mu.RLock()
 	baseLSNs := slices.Clone(w.segmentBaseLSNs)
 	w.mu.RUnlock()
@@ -611,6 +672,10 @@ func (w *WAL) requestIntervalFlush() {
 // interrupted cut leaves an overlap that recovery reconciles rather than losing
 // data.
 func (w *WAL) doCut(upTo uint64) error {
+	if w.broken != nil {
+		return w.broken
+	}
+
 	w.mu.RLock()
 	baseLSNs := slices.Clone(w.segmentBaseLSNs)
 	firstLSN := w.firstLSN
@@ -701,6 +766,8 @@ func (w *WAL) cutRewriteBoundary(baseLSNs []uint64, boundary int, cut uint64) er
 		return err
 	}
 
+	w.adopt(replacement)
+
 	for i := 0; i <= boundary; i++ {
 		if err := w.removeSegmentFile(baseLSNs[i]); err != nil {
 			_ = replacement.Close()
@@ -760,6 +827,8 @@ func (w *WAL) cutEverything(baseLSNs []uint64, nextLSN uint64) error {
 	if err != nil {
 		return err
 	}
+
+	w.adopt(replacement)
 
 	for i := range baseLSNs {
 		if err := w.removeSegmentFile(baseLSNs[i]); err != nil {
