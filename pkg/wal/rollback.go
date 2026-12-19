@@ -35,18 +35,27 @@ func (w *WAL) mark() rollbackMark {
 // were never published, so readers never saw them. If the rollback fails the
 // WAL is marked broken and the broken error is returned.
 func (w *WAL) rollBack(m rollbackMark) error {
-	if err := w.rewind(m); err != nil {
-		w.broken = fmt.Errorf("%w: %w", ErrBroken, err)
-		w.opts.logger.Error("wal: rollback of a failed append failed",
-			Field{Key: logKeyError, Value: err.Error()},
-		)
-
+	if w.broken != nil {
 		return w.broken
+	}
+
+	if err := w.rewind(m); err != nil {
+		return w.breakWith(err)
 	}
 
 	w.nextLSN = m.nextLSN
 
 	return nil
+}
+
+// breakWith marks the WAL broken by err and returns the broken error.
+func (w *WAL) breakWith(err error) error {
+	w.broken = fmt.Errorf("%w: %w", ErrBroken, err)
+	w.opts.logger.Error("wal: failed append could not be rolled back",
+		Field{Key: logKeyError, Value: err.Error()},
+	)
+
+	return w.broken
 }
 
 // rewind does the file work of rollBack. New segments are removed before the

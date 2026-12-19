@@ -2,6 +2,7 @@ package segment
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"os"
 	"time"
@@ -58,18 +59,38 @@ type ScanResult struct {
 // fsyncs its header, then fsyncs the directory so the new file is durable. It
 // fails if a segment with that base LSN already exists.
 func Create(root *os.Root, baseLSN uint64) (*Segment, error) {
+	return CreateWrapped(root, baseLSN, nil)
+}
+
+// CreateWrapped is Create with the new file wrapped by wrap, when wrap is not
+// nil, before its header is written; the WAL uses it to install a test's
+// fault-injecting file. If a step after the file was made fails, the file is
+// closed and removed again, so a failed Create leaves no segment behind; if
+// that removal fails, the error also wraps ErrLeftBehind.
+func CreateWrapped(root *os.Root, baseLSN uint64, wrap func(File) File) (seg *Segment, err error) {
 	name := Name(baseLSN)
 
-	file, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	created, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	// Close the file unless we hand ownership to the caller; on success the
-	// returned *Segment keeps it open.
+
+	var file File = created
+	if wrap != nil {
+		file = wrap(file)
+	}
+
+	// Close and remove the file unless we hand ownership to the caller; on
+	// success the returned *Segment keeps it open.
 	committed := false
 	defer func() {
-		if !committed {
-			_ = file.Close()
+		if committed {
+			return
+		}
+
+		_ = file.Close()
+		if removeErr := removeCreated(root, name); removeErr != nil {
+			err = errors.Join(err, ErrLeftBehind, removeErr)
 		}
 	}()
 
@@ -99,6 +120,16 @@ func Create(root *os.Root, baseLSN uint64) (*Segment, error) {
 		size:    HeaderSize,
 		lastLSN: baseLSN - 1,
 	}, nil
+}
+
+// removeCreated removes a file a failed Create made and fsyncs the directory so
+// the removal is durable.
+func removeCreated(root *os.Root, name string) error {
+	if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	return fsyncDir(root)
 }
 
 // Open opens the existing segment named for baseLSN inside root for read/write,

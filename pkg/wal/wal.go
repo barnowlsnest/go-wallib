@@ -169,12 +169,12 @@ func (w *WAL) recover() (*RecoveryReport, error) {
 
 // initEmptyLog creates the first segment of a brand-new log.
 func (w *WAL) initEmptyLog() (*RecoveryReport, error) {
-	seg, err := segment.Create(w.root, 1)
+	seg, err := segment.CreateWrapped(w.root, 1, w.opts.fileWrap)
 	if err != nil {
 		return nil, err
 	}
 
-	w.active = w.adopt(seg)
+	w.active = seg
 	w.segmentBaseLSNs = []uint64{1}
 	w.indexes = make(map[uint64][]segment.IndexEntry)
 	w.nextLSN = 1

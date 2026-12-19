@@ -506,12 +506,16 @@ func (w *WAL) roll(baseLSN uint64) error {
 		return err
 	}
 
-	newSegment, err := segment.Create(w.root, baseLSN)
+	newSegment, err := segment.CreateWrapped(w.root, baseLSN, w.opts.fileWrap)
 	if err != nil {
+		if errors.Is(err, segment.ErrLeftBehind) {
+			// A stray seg-<baseLSN> would later overlap the active segment and
+			// make recovery drop it, so the WAL cannot go on.
+			return w.breakWith(err)
+		}
+
 		return err
 	}
-
-	w.adopt(newSegment)
 
 	sealed := w.active
 
@@ -823,12 +827,10 @@ func (w *WAL) cutEverything(baseLSNs []uint64, nextLSN uint64) error {
 		return err
 	}
 
-	replacement, err := segment.Create(w.root, nextLSN)
+	replacement, err := segment.CreateWrapped(w.root, nextLSN, w.opts.fileWrap)
 	if err != nil {
 		return err
 	}
-
-	w.adopt(replacement)
 
 	for i := range baseLSNs {
 		if err := w.removeSegmentFile(baseLSNs[i]); err != nil {

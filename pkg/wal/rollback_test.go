@@ -20,10 +20,12 @@ var errInjected = errors.New("injected failure")
 // faults makes the segment files a WAL writes fail on demand. Each counter is
 // the number of calls to let through before one injected failure; -1 never fails.
 type faults struct {
-	mu        sync.Mutex
-	writes    int
-	syncs     int
-	truncates int
+	// onSyncFail, when set, runs just before an injected fsync failure.
+	onSyncFail func()
+	mu         sync.Mutex
+	writes     int
+	syncs      int
+	truncates  int
 }
 
 func newFaults() *faults {
@@ -74,6 +76,10 @@ func (f *faultFile) WriteAt(p []byte, off int64) (int, error) {
 
 func (f *faultFile) Sync() error {
 	if f.faults.hit(&f.faults.syncs) {
+		if f.faults.onSyncFail != nil {
+			f.faults.onSyncFail()
+		}
+
 		return errInjected
 	}
 
@@ -272,4 +278,87 @@ func (s *RollbackSuite) TestFailedRollbackBreaksWAL() {
 	_, err = reopened.Append(context.Background(), appendDeleteCommand)
 	s.Require().NoError(err)
 	s.Require().NoError(reopened.Close())
+}
+
+// A roll whose new segment fails after its file was made removes that file, so
+// no stray segment is left to overlap the active one, and the next roll works.
+func (s *RollbackSuite) TestFailedSegmentCreateLeavesNoFile() {
+	w := s.open(
+		WithSyncPolicy(SyncBatched),
+		WithMaxSegmentSize(int64(segment.HeaderSize+record.EncodedSize(len(appendSetCommand)))),
+	)
+
+	_, err := w.Append(context.Background(), appendSetCommand)
+	s.Require().NoError(err)
+
+	// The roll fsyncs the full segment, then the new segment's header fsync fails.
+	s.faults.set(&s.faults.syncs, 1)
+	_, err = w.Append(context.Background(), appendSetCommand)
+	s.Require().ErrorIs(err, errInjected)
+	s.Require().NotErrorIs(err, ErrBroken)
+	s.Require().Equal(1, s.segmentFiles())
+
+	actualLSN, err := w.Append(context.Background(), appendDeleteCommand)
+	s.Require().NoError(err)
+	s.Require().Equal(uint64(2), actualLSN)
+	s.Require().NoError(w.Close())
+
+	actualLSNs, actualPayloads := s.readAll()
+	s.Require().Equal([]uint64{1, 2}, actualLSNs)
+	s.Require().Equal([][]byte{appendSetCommand, appendDeleteCommand}, actualPayloads)
+	s.Require().Equal(2, s.segmentFiles())
+}
+
+// If the file of a failed new segment cannot be removed, the WAL is broken.
+func (s *RollbackSuite) TestFailedSegmentCleanupBreaksWAL() {
+	if os.Geteuid() == 0 {
+		s.T().Skip("root ignores directory permissions")
+	}
+
+	w := s.open(
+		WithSyncPolicy(SyncBatched),
+		WithMaxSegmentSize(int64(segment.HeaderSize+record.EncodedSize(len(appendSetCommand)))),
+	)
+
+	_, err := w.Append(context.Background(), appendSetCommand)
+	s.Require().NoError(err)
+
+	// A read-only directory makes removing the failed segment's file fail.
+	s.faults.onSyncFail = func() { s.Require().NoError(os.Chmod(s.dir, 0o500)) }
+	defer func() { s.Require().NoError(os.Chmod(s.dir, 0o700)) }()
+
+	s.faults.set(&s.faults.syncs, 1)
+	_, err = w.Append(context.Background(), appendSetCommand)
+	s.Require().ErrorIs(err, ErrBroken)
+	s.Require().ErrorIs(err, segment.ErrLeftBehind)
+
+	_, err = w.Append(context.Background(), appendDeleteCommand)
+	s.Require().ErrorIs(err, ErrBroken)
+
+	s.Require().NoError(os.Chmod(s.dir, 0o700))
+	s.Require().NoError(w.Close())
+}
+
+// A request that fails on its own and whose rollback also fails reports ErrBroken.
+func (s *RollbackSuite) TestFailedRequestRollbackFailureReportsBroken() {
+	w := s.open(
+		WithSyncPolicy(SyncBatched),
+		WithMaxSegmentSize(int64(segment.HeaderSize+2*record.EncodedSize(len(appendSetCommand)))),
+	)
+
+	_, err := w.Append(context.Background(), appendSetCommand)
+	s.Require().NoError(err)
+
+	// The second record rolls to seg-3, which already exists, after the roll
+	// wrote the first; cutting that first record back out then fails.
+	blocker := filepath.Join(s.dir, segment.Name(3))
+	s.Require().NoError(os.WriteFile(blocker, nil, 0o600))
+	s.faults.set(&s.faults.truncates, 0)
+
+	_, err = w.AppendBatch(context.Background(), [][]byte{appendSetCommand, appendSetCommand})
+	s.Require().ErrorIs(err, ErrBroken)
+
+	_, err = w.Append(context.Background(), appendDeleteCommand)
+	s.Require().ErrorIs(err, ErrBroken)
+	s.Require().NoError(w.Close())
 }
