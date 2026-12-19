@@ -2,6 +2,7 @@ package segment
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"os"
 	"time"
@@ -14,7 +15,7 @@ import (
 // single writable Segment. All file access is confined to the WAL directory via
 // the *os.Root the WAL holds.
 type Segment struct {
-	file *os.File
+	file File
 	name string
 	// staged holds encoded records that Stage added and Flush has not written yet.
 	staged []byte
@@ -27,6 +28,16 @@ type Segment struct {
 	size          int64  // total bytes written, including the header
 	lastLSN       uint64 // highest record LSN; baseLSN-1 when the segment is empty
 	stagedLastLSN uint64 // highest LSN in staged
+}
+
+// File is the part of *os.File a Segment uses. It exists so tests can wrap a
+// segment's file to inject write, fsync and truncate failures.
+type File interface {
+	io.ReaderAt
+	io.WriterAt
+	Sync() error
+	Truncate(size int64) error
+	Close() error
 }
 
 // maxRetainedStaged is the largest staged buffer kept for reuse after a Flush.
@@ -48,18 +59,38 @@ type ScanResult struct {
 // fsyncs its header, then fsyncs the directory so the new file is durable. It
 // fails if a segment with that base LSN already exists.
 func Create(root *os.Root, baseLSN uint64) (*Segment, error) {
+	return CreateWrapped(root, baseLSN, nil)
+}
+
+// CreateWrapped is Create with the new file wrapped by wrap, when wrap is not
+// nil, before its header is written; the WAL uses it to install a test's
+// fault-injecting file. If a step after the file was made fails, the file is
+// closed and removed again, so a failed Create leaves no segment behind; if
+// that removal fails, the error also wraps ErrLeftBehind.
+func CreateWrapped(root *os.Root, baseLSN uint64, wrap func(File) File) (seg *Segment, err error) {
 	name := Name(baseLSN)
 
-	file, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	created, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	// Close the file unless we hand ownership to the caller; on success the
-	// returned *Segment keeps it open.
+
+	var file File = created
+	if wrap != nil {
+		file = wrap(file)
+	}
+
+	// Close and remove the file unless we hand ownership to the caller; on
+	// success the returned *Segment keeps it open.
 	committed := false
 	defer func() {
-		if !committed {
-			_ = file.Close()
+		if committed {
+			return
+		}
+
+		_ = file.Close()
+		if removeErr := removeCreated(root, name); removeErr != nil {
+			err = errors.Join(err, ErrLeftBehind, removeErr)
 		}
 	}()
 
@@ -89,6 +120,16 @@ func Create(root *os.Root, baseLSN uint64) (*Segment, error) {
 		size:    HeaderSize,
 		lastLSN: baseLSN - 1,
 	}, nil
+}
+
+// removeCreated removes a file a failed Create made and fsyncs the directory so
+// the removal is durable.
+func removeCreated(root *os.Root, name string) error {
+	if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	return fsyncDir(root)
 }
 
 // Open opens the existing segment named for baseLSN inside root for read/write,
@@ -139,6 +180,10 @@ func Open(root *os.Root, baseLSN uint64) (*Segment, error) {
 		lastLSN: baseLSN - 1,
 	}, nil
 }
+
+// WrapFile replaces the segment's file with wrap(file). The WAL uses it only to
+// install a test's fault-injecting file.
+func (s *Segment) WrapFile(wrap func(File) File) { s.file = wrap(s.file) }
 
 // Name returns the segment's filename (relative to the WAL directory root).
 func (s *Segment) Name() string { return s.name }
@@ -288,6 +333,32 @@ func (s *Segment) TruncateTo(offset int64) error {
 	}
 
 	s.size = offset
+
+	return nil
+}
+
+// Rewind drops everything from byte offset onward, counting staged bytes as if
+// they followed the file. lastLSN is the highest LSN left before offset. If
+// offset is past the file's end, only staged bytes are dropped, as Discard does,
+// and the file is not touched. Otherwise every staged byte is dropped and the
+// file is truncated to offset and fsynced, which also removes any bytes a failed
+// write left past the file's end; the index loses its entries from offset on.
+func (s *Segment) Rewind(offset int64, lastLSN uint64) error {
+	if offset > s.size {
+		s.Discard(int(offset-s.size), lastLSN)
+
+		return nil
+	}
+
+	s.Discard(0, 0)
+	if err := s.TruncateTo(offset); err != nil {
+		return err
+	}
+
+	s.lastLSN = lastLSN
+	for len(s.index) > 0 && s.index[len(s.index)-1].Offset >= offset {
+		s.index = s.index[:len(s.index)-1]
+	}
 
 	return nil
 }

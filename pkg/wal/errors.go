@@ -28,4 +28,15 @@ var (
 	// ErrInvalidOption is returned by Open when an Option was given a value
 	// outside its valid range.
 	ErrInvalidOption = errors.New("wal: invalid option")
+
+	// ErrBroken is returned once rolling back a failed append has failed. The
+	// log files may then hold records of the failed append, so the WAL refuses
+	// appends, truncates and cuts until it is reopened, when recovery decides
+	// what the log holds. An append error that wraps ErrBroken does not promise
+	// that nothing was written.
+	ErrBroken = errors.New("wal: broken after a failed rollback")
+
+	// ErrInvalidHookResult is returned by AppendBatchWithHook when the hook's
+	// Prepare returns a keep list whose length differs from the payload count.
+	ErrInvalidHookResult = errors.New("wal: hook keep list does not match payloads")
 )

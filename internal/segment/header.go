@@ -30,6 +30,9 @@ var (
 	ErrUnknownVersion = errors.New("wal/segment: unknown format version")
 	// ErrCorrupt indicates a truncated header or a header CRC mismatch.
 	ErrCorrupt = errors.New("wal/segment: corrupt segment")
+	// ErrLeftBehind is joined to a Create error when the file Create made could
+	// not be removed after a later step failed, so it may still be on disk.
+	ErrLeftBehind = errors.New("wal/segment: failed segment file left behind")
 )
 
 // Header is the decoded segment header.

@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/barnowlsnest/go-logslib/v2/pkg/logger"
+
+	"github.com/barnowlsnest/go-wallib/internal/segment"
 )
 
 // SyncPolicy controls when data is fsynced relative to acknowledging an append.
@@ -68,6 +70,7 @@ const (
 // minimize struct padding (the interface, which carries a pointer, comes first).
 type options struct {
 	logger              Logger
+	fileWrap            func(segment.File) segment.File
 	maxSegmentSize      int64
 	maxOperationTimeout time.Duration
 	maxRecordSize       int
@@ -147,5 +150,13 @@ func WithLogger(customLogger Logger) Option {
 		if customLogger != nil {
 			o.logger = customLogger
 		}
+	}
+}
+
+// withFileWrapper makes the WAL wrap every segment file its writer uses with
+// wrap. It is for tests that inject file failures.
+func withFileWrapper(wrap func(segment.File) segment.File) Option {
+	return func(o *options) {
+		o.fileWrap = wrap
 	}
 }
