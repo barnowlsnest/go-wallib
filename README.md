@@ -213,15 +213,19 @@ Call `Sync()` at any time to force a flush regardless of policy.
 per the configured `SyncPolicy`. If it returns an error, the record was rolled
 back: a failed write or fsync cuts the log back to where it stood before the
 group commit, so the record is never read or recovered. The exception is an
-error wrapping `ErrBroken`: the rollback itself failed, the record may remain,
-and the WAL refuses appends, truncates and cuts until it is reopened. If the
+error wrapping `ErrBroken`: either the rollback itself failed and the record
+may remain, or a new segment file could not be removed after its creation
+failed. Either way the WAL refuses appends, truncates and cuts until it is
+reopened, and `CutOffset` can return `ErrBroken` for the same reason. If the
 process dies before `Append` returns, the record may or may not be durable, and
 a retry may create a duplicate with a **new** LSN. Deduplicate using a key
 embedded in the payload — **not** the LSN.
 
 `AppendBatchWithHook` takes an `AppendHook` whose `Prepare`, `Commit` and
 `Abort` run on the writer goroutine around the request's write. `Prepare` picks
-which payloads to write; `Commit` runs once they are committed, `Abort` when
+which payloads to write; if it keeps none, the request succeeds with no LSNs,
+`Commit` still runs, and the log is unchanged. `Commit` runs once they are
+committed, `Abort` when
 the request fails. Since the writer handles one request at a time, a hook can
 keep state such as a deduplication set consistent with the log without a lock
 held across the append.
